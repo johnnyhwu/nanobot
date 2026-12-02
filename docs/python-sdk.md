@@ -197,19 +197,6 @@ For most users, the mental model is:
 4. Read `RunResult` or stream events.
 5. Use session/memory/runtime helpers only when you need more control.
 
-## SDK Or OpenAI-Compatible API?
-
-nanobot has two programming surfaces:
-
-| Use | Choose | Why |
-|-----|--------|-----|
-| Python code running in the same process as nanobot | Python SDK | Direct access to `RunResult`, sessions, memory, runtime helpers, hooks, and stream events. |
-| Existing OpenAI-compatible clients, another language, or a separate process | [OpenAI-Compatible API](openai-api.md) | HTTP `/v1/chat/completions` compatibility with familiar client libraries. |
-
-The Python SDK is best when you are writing evals, notebooks, benchmark runners, product backends, local scripts, or integrations that should control nanobot directly.
-
-The OpenAI-compatible API is best when you already have an HTTP client, want process isolation, or need to call nanobot from a non-Python service.
-
 ## Common Patterns
 
 ### Use a specific config or workspace
@@ -426,7 +413,6 @@ The SDK page is the programming entry point. The fuller conceptual and configura
 | Pasteable provider recipes | [Provider Cookbook](provider-cookbook.md) |
 | Complete configuration reference | [Configuration](configuration.md) |
 | Long-term memory design | [Memory](memory.md) |
-| HTTP API instead of Python SDK | [OpenAI-Compatible API](openai-api.md) |
 | Debugging install, config, provider, or runtime failures | [Troubleshooting](troubleshooting.md) |
 
 ## API Reference
@@ -452,7 +438,7 @@ Run the agent once and return a `RunResult`.
 |-------|------|---------|-------------|
 | `message` | `str` | *(required)* | The user message to process. |
 | `session_key` | `str` | `"sdk:default"` | Session identifier for conversation isolation. Different keys get independent history. |
-| `channel` | `str` | `"cli"` | Logical channel label used in runtime context. |
+| `channel` | `str` | `"cli"` | Logical channel label. A registered channel can supply its reply format; the SDK default does not request terminal formatting. |
 | `chat_id` | `str` | `"direct"` | Logical chat identifier used in runtime context. |
 | `sender_id` | `str` | `"user"` | Logical sender identifier used in runtime context. |
 | `media` | `list[str] \| None` | `None` | Optional local media paths attached to the message. |
@@ -494,7 +480,7 @@ async for event in bot.stream("Generate a long answer"):
 | `await wait()` | Wait for the run to finish and return `RunResult`. |
 | `await text()` | Wait for the run to finish and return `RunResult.content`. |
 | `await cancel()` | Cancel the run and release stream resources. |
-| `await aclose()` | Close the stream; equivalent cleanup primitive for `async with` / manual lifecycle code. |
+| `await aclose()` | Close the stream and cancel the run if it is still active. Use `contextlib.aclosing(run)` for cleanup with `async with`. |
 
 SDK runs with different session keys may overlap, including runs with per-run `model` or `model_preset` overrides. Each run receives an immutable runtime without mutating the instance default. Runs sharing one session key remain serialized.
 
@@ -511,7 +497,7 @@ SDK runs with different session keys may overlap, including runs with per-run `m
 | `arguments` | `dict \| None` | Tool arguments when available. |
 | `iteration` | `int \| None` | Agent loop iteration when available. |
 | `resuming` | `bool \| None` | Whether a text segment ended before more tool work. |
-| `usage` | `dict[str, int]` | Token usage on completion events. |
+| `usage` | `LLMUsage \| None` | Token usage on completion events, when available. |
 | `error` | `str \| None` | Error text on failed events. |
 | `metadata` | `dict` | Additional event metadata. |
 
@@ -548,10 +534,13 @@ async with Nanobot.from_config() as bot:
 | `content` | `str` | The agent's final text response. |
 | `tools_used` | `list[str]` | Tool names used during the run. |
 | `messages` | `list[dict]` | Final message list from the run. |
-| `usage` | `dict[str, int]` | Token usage reported or estimated by the runtime. |
+| `usage` | `LLMUsage \| None` | Token usage reported or estimated by the runtime, when available. |
 | `stop_reason` | `str \| None` | Why the run stopped, such as `"completed"` or `"max_iterations"`. |
-| `error` | `str \| None` | Error text when the run failed inside the agent runtime. |
+| `error` | `str \| None` | Diagnostic for the caller when the run failed. Don't display it as an assistant reply. |
+| `failure_error_kind` | `str \| None` | Public category for a model failure, such as `billing`, `server`, or `empty_final_response_length`. Use this to select user-facing copy; `content` is empty on a terminal model failure. |
 | `metadata` | `dict` | Outbound metadata such as latency. |
+
+When `usage` is available, use `usage.to_dict()` to serialize it.
 
 ## Session, Memory, And Runtime Helpers
 
@@ -559,14 +548,15 @@ async with Nanobot.from_config() as bot:
 
 | Method | Description |
 |--------|-------------|
-| `await ingest(session_key, messages, metadata=None, source=None, save=True)` | Import existing transcript messages without running the model. |
-| `get(session_key)` | Return a `SessionSnapshot`, or `None` if missing. |
-| `list()` | Return compact `SessionInfo` rows. |
-| `export(session_key)` | Return a trusted full `SessionSnapshot`, including model-only runtime context, suitable for JSON serialization. |
-| `await restore(snapshot, session_key=None, save=True)` | Restore a trusted exported snapshot into an empty session; the returned snapshot is display-safe. |
-| `clear(session_key)` | Clear and persist one session. |
-| `delete(session_key)` | Delete one session from disk and cache. |
-| `flush()` | Flush cached sessions to durable storage. |
+| `await ingest(session_key, messages, metadata=None, source=None)` | Import existing transcript messages without running the model. |
+| `await get(session_key)` | Return a `SessionSnapshot`, or `None` if missing. |
+| `await list()` | Return compact `SessionInfo` rows. |
+| `await export(session_key)` | Return a trusted full `SessionSnapshot`, including model-only runtime context, suitable for JSON serialization. |
+| `await restore(snapshot, session_key=None)` | Restore a trusted exported snapshot into an empty session; the returned snapshot is display-safe. |
+| `await clear(session_key)` | Clear and persist one session. |
+| `await delete(session_key)` | Delete one session from disk and cache. |
+
+Session writes commit before returning. Returned snapshots are detached; changing a snapshot does not save it. See [Session storage](cli-reference.md#session-storage) for upgrade and backup instructions.
 
 Ingested messages must include `role` and `content`. Roles may be `user`, `assistant`, `tool`, or `system`. Other fields, such as `timestamp`, `source_session_id`, or `source_date`, are persisted as message metadata.
 
@@ -589,14 +579,18 @@ Ingested messages must include `role` and `content`. Roles may be `user`, `assis
 | `workspace` | Current runtime workspace path. |
 | `add_context_provider(provider)` | Register an async per-turn context provider and return an unsubscribe callback. |
 | `on_session_turn_persisted(handler)` | Register a best-effort sync or async callback for locally persisted turns and return an unsubscribe callback. |
-| `await compact_session(session_key)` | Run token-based consolidation for a session. |
-| `await compact_idle_session(session_key, max_suffix=8)` | Run idle-session compaction and return its summary. |
+| `await compact_session(session_key)` | Compact a session and return its snapshot. |
+| `await compact_idle_session(session_key)` | Run session compaction and return its summary. |
+
+Both compaction methods serialize with turns for the same session key. Call them after `bot.run()` returns, or from a separate task that can wait for the active turn to finish.
+
+The legacy `max_suffix` keyword is accepted for compatibility but has no effect. Omit it in new calls.
 
 ### Host integration context and persisted-turn callbacks
 
 Host applications can attach external context without copying or modifying the nanobot agent loop. A context provider receives a `RequestContext` before each model turn and may return one or more `RuntimeContextBlock` values. Use `attributes` for caller-owned routing data; nanobot keeps it separate from trusted channel metadata and does not persist it in session messages.
 
-`on_session_turn_persisted()` invokes its callback after a non-ephemeral turn has been saved. The callback receives `SessionTurnPersisted` and may read the completed transcript through `bot.sessions`. Callbacks run in registration order, and async callbacks are awaited before the run continues. They are observational: callback exceptions are logged and suppressed so the completed local turn remains successful. Durable external synchronization must catch failures and persist retry work before the callback returns. During SDK runs, callbacks execute while the session is still serialized and must not re-enter `bot.run()` for the same session.
+`on_session_turn_persisted()` invokes its callback after a non-ephemeral turn has been saved. The callback receives `SessionTurnPersisted` and may read the completed transcript through `bot.sessions`. Callbacks run in registration order, and async callbacks are awaited before the run continues. They are observational: callback exceptions are logged and suppressed so the completed local turn remains successful. Durable external synchronization must catch failures and persist retry work before the callback returns. During SDK runs, callbacks execute while the session is still serialized. Schedule `bot.run()`, `bot.runtime.compact_session()`, or `bot.runtime.compact_idle_session()` for the same session after the callback returns.
 
 ```python
 import json
@@ -637,7 +631,7 @@ async def run_with_external_memory(external_memory, enqueue_retry) -> None:
             return external_context_block(text)
 
         async def sync_saved_turn(event: SessionTurnPersisted):
-            snapshot = bot.sessions.get(event.context.session_key)
+            snapshot = await bot.sessions.get(event.context.session_key)
             if snapshot is not None:
                 try:
                     await external_memory.sync(

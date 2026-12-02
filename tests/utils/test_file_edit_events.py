@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from nanobot.agent.tools.apply_patch import ApplyPatchTool
-from nanobot.agent.tools.filesystem import EditFileTool, WriteFileTool
+from nanobot.agent.tools.filesystem import WriteFileTool
 from nanobot.utils.file_edit_events import (
     FileDiff,
     FileEditResult,
@@ -15,16 +15,11 @@ from nanobot.utils.file_edit_events import (
     build_file_edit_start_event,
     build_unified_diff_payload,
     prepare_file_edit_trackers,
-    read_file_snapshot,
 )
 
 
 def _write_tool(workspace: Path) -> WriteFileTool:
     return WriteFileTool(workspace=workspace)
-
-
-def _edit_tool(workspace: Path) -> EditFileTool:
-    return EditFileTool(workspace=workspace)
 
 
 def _patch_tool(workspace: Path) -> ApplyPatchTool:
@@ -107,10 +102,10 @@ def test_file_edit_result_copies_and_serializes_only_observation(tmp_path: Path)
 async def test_activity_recomputes_diff_when_snapshots_changed(tmp_path: Path, changed_state: str) -> None:
     target = tmp_path / "notes.txt"
     target.write_text("old\n", encoding="utf-8")
-    tool = _edit_tool(tmp_path)
-    params = {"path": "notes.txt", "old_text": "old", "new_text": "new"}
+    tool = _patch_tool(tmp_path)
+    params = {"edits": [{"path": "notes.txt", "action": "replace", "old_text": "old", "new_text": "new"}]}
     [tracker] = prepare_file_edit_trackers(
-        call_id="call-edit", tool_name="edit_file", tool=tool, workspace=tmp_path, params=params,
+        call_id="call-edit", tool_name="apply_patch", tool=tool, workspace=tmp_path, params=params,
     )
     if changed_state == "before":
         target.write_text("old\nexternal\n", encoding="utf-8")
@@ -178,10 +173,10 @@ async def test_file_creation_is_distinct_from_editing_an_empty_file(
     target = tmp_path / "new.txt"
     if before is not None:
         target.write_text(before, encoding="utf-8")
-    tool = _edit_tool(tmp_path)
-    params = {"path": "new.txt", "old_text": "", "new_text": content}
+    tool = _patch_tool(tmp_path)
+    params = {"edits": [{"path": "new.txt", "action": "add", "new_text": content}]}
     [tracker] = prepare_file_edit_trackers(
-        call_id="call-create", tool_name="edit_file", tool=tool, workspace=tmp_path,
+        call_id="call-create", tool_name="apply_patch", tool=tool, workspace=tmp_path,
         params=params,
     )
     await tool.execute(**params)
@@ -211,18 +206,52 @@ def test_unified_diff_payload_truncates_large_diffs() -> None:
     assert len(body_lines) == 5
 
 
+def test_unified_diff_clips_long_content_without_changing_header_counts() -> None:
+    payload = build_unified_diff_payload(
+        "old line\nkeep this\n", "new line\nkeep this\n", max_line_chars=3,
+    )
+    assert payload == {
+        "format": "unified",
+        "context": 3,
+        "truncated": True,
+        "text": "--- before\n+++ after\n@@ -1,2 +1,2 @@\n+new\n-old\n kee",
+    }
+
+
+@pytest.mark.parametrize(("max_lines", "expected_tail", "truncated"), [
+    (2, "", True),
+    (3, "\n@@ -3,0 +3 @@\n+new last", True),
+    (4, "\n@@ -3 +3 @@\n+new last\n-old last", False),
+])
+def test_unified_diff_line_limit_across_hunks(
+    max_lines: int, expected_tail: str, truncated: bool,
+) -> None:
+    payload = build_unified_diff_payload(
+        "old first\nkeep\nold last\n",
+        "new first\nkeep\nnew last\n",
+        context_lines=0,
+        max_lines=max_lines,
+    )
+
+    assert payload == {
+        "format": "unified",
+        "context": 0,
+        "truncated": truncated,
+        "text": "--- before\n+++ after\n@@ -1 +1 @@\n+new first\n-old first" + expected_tail,
+    }
+
+
 def test_binary_file_is_reported_but_not_counted(tmp_path: Path) -> None:
     target = tmp_path / "data.bin"
     target.write_bytes(b"\x00\x01before")
     trackers = prepare_file_edit_trackers(
         call_id="call-bin",
-        tool_name="edit_file",
-        tool=_edit_tool(tmp_path),
+        tool_name="apply_patch",
+        tool=_patch_tool(tmp_path),
         workspace=tmp_path,
-        params={"path": "data.bin", "old_text": "before", "new_text": "after"},
+        params={"edits": [{"path": "data.bin", "action": "replace", "old_text": "before", "new_text": "after"}]},
     )
     [tracker] = trackers
-    assert not read_file_snapshot(target).countable
     target.write_bytes(b"\x00\x01after")
     event = build_file_edit_end_event(tracker)
     assert event["binary"] is True
@@ -230,9 +259,15 @@ def test_binary_file_is_reported_but_not_counted(tmp_path: Path) -> None:
     assert "diff" not in event
 
 
-def test_binary_before_file_is_reported_but_not_counted(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "before", [b"\x00\x01before", b"text\n" * 20], ids=["binary", "oversized"],
+)
+def test_unavailable_before_is_reported_but_not_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: bytes,
+) -> None:
+    monkeypatch.setattr("nanobot.utils.file_edit_events._MAX_SNAPSHOT_BYTES", 64)
     target = tmp_path / "data.bin"
-    target.write_bytes(b"\x00\x01before")
+    target.write_bytes(before)
     trackers = prepare_file_edit_trackers(
         call_id="call-bin",
         tool_name="write_file",
@@ -347,4 +382,18 @@ def test_untracked_tools_do_not_prepare_file_edit_trackers(tmp_path: Path) -> No
         tool=None,
         workspace=tmp_path,
         params={"path": "created-by-shell.txt"},
+    ) == []
+
+
+def test_edit_progress_does_not_snapshot_a_denied_target(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (tmp_path / "outside.txt").write_text("private", encoding="utf-8")
+    tool = WriteFileTool(workspace=workspace, allowed_dir=workspace)
+    assert prepare_file_edit_trackers(
+        call_id="denied",
+        tool_name="write_file",
+        tool=tool,
+        workspace=workspace,
+        params={"path": "../outside.txt", "content": "new"},
     ) == []

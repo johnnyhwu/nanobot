@@ -73,10 +73,10 @@ describe("quick pairing", () => {
     let finish!: (value: { id: string }) => void;
     mocks.action.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     mocks.connect.mockRejectedValueOnce(new Error("ssh_connection_closed"));
-    fireEvent.click(screen.getByRole("button", { name: "Connect", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     act(() => { if (typeof expiry === "function") expiry(); });
     await act(async () => finish({ id: "paired-server" }));
-    expect(await screen.findByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
     expect(screen.getByRole("heading", { name: "Open this nanobot?" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Get a new command" })).not.toBeInTheDocument();
   });
@@ -313,7 +313,7 @@ describe("quick pairing", () => {
     act(() => { vi.advanceTimersByTime(199); });
     expect(button).toHaveTextContent("Copy command");
     act(() => { vi.advanceTimersByTime(1); });
-    expect(button).toHaveTextContent("Preparing your connection…");
+    expect(button).toHaveTextContent("Preparing your connection");
     expect(screen.getByRole("status").closest("button")).toBe(button);
     await act(async () => finish(request()));
     expect(button).toHaveTextContent("Copy command");
@@ -339,7 +339,7 @@ describe("quick pairing", () => {
     fireEvent.click(screen.getByRole("button", { name: "Review connection" }));
     act(() => { vi.advanceTimersByTime(200); });
     expect(screen.getByRole("textbox", { name: "Connection code" })).toHaveValue("nbpc1.unfinished");
-    expect(screen.getByRole("button", { name: "Checking the connection link…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Checking the connection link" })).toBeDisabled();
     chooseOtherWay("SSH connection");
     expect(ssh).toHaveBeenCalledOnce();
   });

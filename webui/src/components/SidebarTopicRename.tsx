@@ -1,0 +1,86 @@
+import { useEffect, useRef, useState } from "react";
+import { Check, X } from "@/icons";
+import { useTranslation } from "react-i18next";
+
+import { Input } from "@/components/ui/input";
+
+interface SidebarTopicRenameProps {
+  title: string;
+  onSave: (title: string) => void;
+  onClose: () => void;
+}
+
+export function SidebarTopicRename({ title, onSave, onClose }: SidebarTopicRenameProps) {
+  const { t } = useTranslation();
+  const [value, setValue] = useState(title);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const composingRef = useRef(false);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  const save = () => {
+    const cleaned = value.trim();
+    if (!cleaned) return;
+    onSave(cleaned);
+    onClose();
+  };
+
+  return (
+    <form
+      data-sidebar-topic-rename
+      className="min-w-0 flex-1 py-0.5"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+      onClick={(event) => event.stopPropagation()}
+      onPointerDown={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        const composing = composingRef.current
+          || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+        if (event.key === "Enter" && event.target === inputRef.current) {
+          event.preventDefault();
+          if (!composing) void save();
+        } else if (event.key === "Escape" && !composing) {
+          event.preventDefault();
+          onClose();
+        }
+      }}
+    >
+      <div className="flex min-w-0 items-center gap-0.5">
+        <Input
+          ref={inputRef}
+          className="h-7 min-w-0 flex-1 rounded-md border-sidebar-border bg-sidebar px-1.5 py-0 text-[13px]"
+          aria-label={t("chat.renamePlaceholder")}
+          placeholder={t("chat.renamePlaceholder")}
+          value={value}
+          maxLength={160}
+          onCompositionStart={() => { composingRef.current = true; }}
+          onCompositionEnd={() => { composingRef.current = false; }}
+          onChange={(event) => setValue(event.target.value)}
+        />
+        <button
+          type="submit"
+          aria-label={t("chat.renameSave")}
+          disabled={!value.trim()}
+          className="touch-target inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-sidebar-foreground disabled:opacity-40"
+        >
+          <Check className="h-3.5 w-3.5" aria-hidden />
+        </button>
+        <button
+          type="button"
+          aria-label={t("common.cancel")}
+          onClick={onClose}
+          className="touch-target inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-sidebar-muted-foreground disabled:opacity-40"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden />
+        </button>
+      </div>
+    </form>
+  );
+}

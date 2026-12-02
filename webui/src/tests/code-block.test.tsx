@@ -1,47 +1,49 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import type { HighlightedCodeProps } from "@/components/HighlightedCode";
 
 import { CodeBlock } from "@/components/CodeBlock";
 import { ThemeProvider } from "@/hooks/useTheme";
 
-const mockedStyles = vi.hoisted(() => ({
-  dark: { pre: { background: "#111" } },
-  light: { pre: { background: "#fff" } },
-}));
+const failures = vi.hoisted(() => new Set<string>());
 
-vi.mock("react-syntax-highlighter/dist/esm/prism-async-light", () => ({
-  default: ({
-    children,
-    language,
-    style,
-    customStyle,
-  }: {
-    children: string;
-    language?: string;
-    style: Record<string, unknown>;
-    customStyle?: React.CSSProperties;
-  }) => (
-    <pre
-      data-testid="highlighted-code"
-      data-language={language}
-      data-theme={style === mockedStyles.dark ? "dark" : "light"}
-      style={customStyle}
-    >
-      <code>{children}</code>
-    </pre>
-  ),
-}));
-
-vi.mock("react-syntax-highlighter/dist/esm/styles/prism/one-dark", () => ({
-  default: mockedStyles.dark,
-}));
-
-vi.mock("react-syntax-highlighter/dist/esm/styles/prism/one-light", () => ({
-  default: mockedStyles.light,
+// Test CodeBlock's controls and enhancement boundary here; token/DOM rendering has dedicated real-engine and browser coverage.
+vi.mock("@/components/HighlightedCode", () => ({
+  HighlightedCode: ({ code, language, viewportHighlight }: HighlightedCodeProps) => {
+    if (failures.has(code)) throw new Error("Grammar download failed");
+    return <pre data-testid="highlighted-code" data-language={language || "text"}
+      style={{ overflow: viewportHighlight ? "visible" : "auto" }}><code data-code-text="">{code}</code></pre>;
+  },
 }));
 
 describe("CodeBlock", () => {
+  it("contains a failed grammar, preserves source and copy, and enhances changed source", async () => {
+    const source = "; 中文 😀\r\n[server]\r\nhost=localhost\r\n";
+    failures.add(source);
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { rerender } = render(<><textarea defaultValue="keep draft" /><CodeBlock code={source} language="ini" /></>);
+      await waitFor(() => expect(warnings).toHaveBeenCalledWith("Code highlighting failed.", expect.any(Error)));
+      expect(screen.getByTestId("plain-code-fallback").textContent).toBe(source);
+      expect(screen.getByRole("textbox")).toHaveValue("keep draft");
+      await user.click(screen.getByRole("button", { name: "Copy code" }));
+      expect(writeText).toHaveBeenCalledWith(source);
+      rerender(<><textarea defaultValue="keep draft" /><CodeBlock code={source + "; updated"} language="ini" /></>);
+      expect((await screen.findByTestId("highlighted-code")).textContent).toBe(source + "; updated");
+      expect(screen.getByRole("textbox")).toHaveValue("keep draft");
+    } finally {
+      failures.clear();
+      errors.mockRestore();
+      warnings.mockRestore();
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("renders and copies a large code block in full without pagination", async () => {
     const user = userEvent.setup();
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -53,7 +55,8 @@ describe("CodeBlock", () => {
 
     try {
       render(<CodeBlock code={source} language="typescript" showLineNumbers />);
-      expect((await screen.findByTestId("highlighted-code")).textContent).toBe(source);
+      const code = await screen.findByTestId("highlighted-code");
+      expect([...code.querySelectorAll("[data-code-text]")].map(node => node.textContent).join("")).toBe(source);
       expect(screen.getAllByRole("button")).toHaveLength(1);
       await user.click(screen.getByRole("button", { name: "Copy code" }));
       expect(writeText).toHaveBeenCalledWith(source);
@@ -139,7 +142,7 @@ describe("CodeBlock", () => {
     expect(screen.queryByText("ts")).not.toBeInTheDocument();
     expect(screen.getByTestId("plain-code-fallback")).toHaveClass("text-foreground/90");
     expect(screen.getByTestId("plain-code-fallback")).toHaveClass("bg-transparent");
-    expect(screen.getByTestId("plain-code-fallback")).toHaveClass("py-4", "pl-5", "pr-14");
+    expect(screen.getByTestId("plain-code-fallback")).toHaveClass("py-4", "pl-5", "pr-[var(--code-action-gutter,3.5rem)]");
 
     const container = screen.getByTestId("plain-code-fallback").closest(".not-prose");
     expect(container).toHaveClass("relative", "rounded-floating", "bg-secondary/70");
@@ -147,8 +150,9 @@ describe("CodeBlock", () => {
     expect(container).toHaveAttribute("data-language", "ts");
 
     const copyButton = screen.getByRole("button", { name: "Copy code" });
-    expect(copyButton.parentElement).toBe(container);
-    expect(copyButton).toHaveClass("absolute", "h-8", "w-8", "rounded-full");
+    expect(container).toContainElement(copyButton);
+    expect(copyButton.parentElement).toHaveClass("absolute", "right-2.5", "top-2.5");
+    expect(copyButton).toHaveClass("h-8", "w-8", "rounded-full");
     expect(copyButton).toHaveTextContent("");
   });
 
@@ -188,7 +192,7 @@ describe("CodeBlock", () => {
     expect(screen.getByText("const value = 1;")).toBeInTheDocument();
   });
 
-  it("normalizes file language aliases before loading Prism", async () => {
+  it("normalizes file language aliases before highlighting", async () => {
     render(
       <ThemeProvider theme="light">
         <CodeBlock language="html" code="<main />" />
@@ -220,7 +224,7 @@ describe("CodeBlock", () => {
       "ansi",
     );
     expect(screen.queryByText("ansi")).not.toBeInTheDocument();
-    expect(screen.getByText("PASS")).toHaveStyle({ color: "#0dbc79" });
+    expect(screen.getByText("PASS")).toHaveStyle({ color: "#86efac" });
     expect(screen.getByText("<script>alert(1)</script>")).toBeInTheDocument();
     expect(document.querySelector("script")).toBeNull();
   });
@@ -239,6 +243,13 @@ describe("CodeBlock", () => {
     expect(screen.getByText("truecolor")).toHaveStyle({
       color: "rgb(35, 209, 139)",
     });
+  });
+
+  it("clears ANSI foreground and background colors on reset", () => {
+    render(<CodeBlock language="ansi" code={"\x1b[31;47merror\x1b[0m normal"} />);
+
+    expect(screen.getByText("error")).toHaveStyle({ color: "#cd3131", backgroundColor: "#e5e5e5" });
+    expect(screen.getByText("normal")).not.toHaveAttribute("style");
   });
 
   it("copies ANSI output as clean text", async () => {
@@ -314,7 +325,7 @@ describe("CodeBlock", () => {
     try {
       const { rerender } = render(
         <ThemeProvider theme="dark">
-          <CodeBlock language="ts" code="const value = 1;" />
+          <CodeBlock language="ansi" code={"\x1b[32mPASS\x1b[0m"} />
         </ThemeProvider>,
       );
 
@@ -323,14 +334,11 @@ describe("CodeBlock", () => {
         await Promise.resolve();
       });
 
-      expect(screen.getByTestId("highlighted-code")).toHaveAttribute(
-        "data-theme",
-        "dark",
-      );
+      expect(screen.getByText("PASS")).toHaveStyle({ color: "#86efac" });
 
       rerender(
         <ThemeProvider theme="light">
-          <CodeBlock language="ts" code="const value = 1;" />
+          <CodeBlock language="ansi" code={"\x1b[32mPASS\x1b[0m"} />
         </ThemeProvider>,
       );
 
@@ -338,10 +346,7 @@ describe("CodeBlock", () => {
         await Promise.resolve();
       });
 
-      expect(screen.getByTestId("highlighted-code")).toHaveAttribute(
-        "data-theme",
-        "light",
-      );
+      expect(screen.getByText("PASS")).toHaveStyle({ color: "#166534" });
       expect(observer).not.toHaveBeenCalled();
     } finally {
       vi.stubGlobal("MutationObserver", originalMutationObserver);

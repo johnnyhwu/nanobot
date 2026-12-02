@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from nanobot.agent.turn_delivery import TurnDeliveryFactory
-from nanobot.bus.events import InboundMessage, OutboundMessage
+from nanobot.bus.events import InboundMessage
 from nanobot.bus.outbound_events import ContextCompactionEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.bus.runtime_events import TurnCompleted
@@ -26,7 +26,7 @@ async def test_internal_compaction_never_reaches_its_result_destination(channel,
     msg = InboundMessage(channel=channel, sender_id="user", chat_id="chat", content="check")
     delivery = factory.create(msg, key)
     metadata = {"_compaction_route": {"channel": channel, "chat_id": "chat"}} if legacy_route else {}
-    idle_events = factory.session_events(key, metadata)
+    idle_events = factory.session_events(key, metadata, generation="generation")
     for sink in (delivery.events, idle_events):
         assert not sink.accepts(ContextCompactionEvent)
         for phase in ("started", "succeeded", "failed", "cancelled"):
@@ -36,17 +36,15 @@ async def test_internal_compaction_never_reaches_its_result_destination(channel,
     delivery.remember_session_route(metadata)
     assert "_compaction_route" not in metadata
 
-    # The same destination still receives the user's own compaction lifecycle.
     user_delivery = factory.create(msg, f"{channel}:chat")
     user_delivery.remember_session_route(metadata)
-    for sink in (user_delivery.events, factory.session_events(f"{channel}:chat", metadata)):
+    for sink in (user_delivery.events, factory.session_events(f"{channel}:chat", metadata, generation="generation")):
         await sink.emit(ContextCompactionEvent("user-compact", "succeeded"))
         assert factory.bus.outbound.get_nowait().event == ContextCompactionEvent(
             "user-compact", "succeeded",
         )
 
 
-@pytest.mark.parametrize("unified", [False, True])
 @pytest.mark.parametrize(("key", "channel", "chat_id", "metadata"), [
     ("slack:C123:1700000000.000100", "slack", "C123",
      {"slack": {"thread_ts": "1700000000.000100"}}),
@@ -60,14 +58,13 @@ async def test_internal_compaction_never_reaches_its_result_destination(channel,
     ("dingtalk:group:conversation:user", "dingtalk", "group:conversation", {}),
 ])
 async def test_session_route_delivers_automatic_and_manual_compaction(
-    key, channel, chat_id, metadata, unified,
+    key, channel, chat_id, metadata,
 ) -> None:
     factory = TurnDeliveryFactory(MessageBus())
     automatic = ContextCompactionEvent(compaction_id="auto-1", phase="started")
     notified = ContextCompactionEvent(
         compaction_id="notified-1", phase="started", notify=True,
     )
-    key = "unified:default" if unified else key
     msg = InboundMessage(
         channel=channel, sender_id="user", chat_id=chat_id, content="hello",
         metadata={
@@ -79,7 +76,7 @@ async def test_session_route_delivers_automatic_and_manual_compaction(
     session_metadata = {}
     delivery.remember_session_route(session_metadata)
 
-    sink = factory.session_events(key, session_metadata)
+    sink = factory.session_events(key, session_metadata, generation="generation")
     assert sink.publish is not None
     await sink.emit(automatic)
     await sink.emit(notified)
@@ -91,16 +88,16 @@ async def test_session_route_delivers_automatic_and_manual_compaction(
     assert [outbound.event for outbound in outbounds] == [automatic, notified]
 
 
-async def test_idle_compaction_keeps_its_route_when_a_unified_session_moves() -> None:
+async def test_idle_compaction_keeps_its_route_when_the_saved_route_changes() -> None:
     factory = TurnDeliveryFactory(MessageBus())
-    key = "unified:default"
+    key = "sdk:workflow"
     session_metadata = {}
     original = InboundMessage(
         channel="slack", sender_id="user", chat_id="C123", content="hello",
         metadata={"slack": {"thread_ts": "1700000000.000100"}},
     )
     factory.create(original, key).remember_session_route(session_metadata)
-    sink = factory.session_events(key, session_metadata)
+    sink = factory.session_events(key, session_metadata, generation="generation")
     assert sink.publish is not None
     await sink.emit(ContextCompactionEvent("compact-1", "started", notify=True))
 
@@ -119,7 +116,7 @@ async def test_idle_compaction_keeps_its_route_when_a_unified_session_moves() ->
 async def test_automatic_compaction_reaches_legacy_websocket_session() -> None:
     factory = TurnDeliveryFactory(MessageBus())
     event = ContextCompactionEvent(compaction_id="compact-1", phase="succeeded")
-    sink = factory.session_events("websocket:chat", {})
+    sink = factory.session_events("websocket:chat", {}, generation="generation")
     assert sink.publish is not None
     await sink.emit(event)
     assert factory.bus.outbound.get_nowait().event is event
@@ -166,43 +163,13 @@ async def test_delivery_maps_model_error_to_failed_turn_completion() -> None:
     )
     delivery = TurnDeliveryFactory(bus).create(msg, msg.session_key)
     delivery.record_stop_reason("error", failure_error_kind="billing")
-
-    await delivery.complete(
-        OutboundMessage(
-            channel="websocket",
-            chat_id="chat-a",
-            content="Sorry, I encountered an error calling the AI model.",
-        ),
-        publish_completion=True,
-    )
+    await delivery.complete(None, publish_completion=True)
 
     assert len(seen) == 1
     assert seen[0].outcome == "failed"
     assert seen[0].failure_kind == "model"
     assert seen[0].failure_error_kind == "billing"
     assert bus.outbound_size == 0
-
-
-@pytest.mark.asyncio
-async def test_delivery_keeps_model_error_message_for_ordinary_channels() -> None:
-    bus = MessageBus()
-    msg = InboundMessage(
-        channel="telegram",
-        sender_id="user",
-        chat_id="chat-a",
-        content="hello",
-    )
-    delivery = TurnDeliveryFactory(bus).create(msg, msg.session_key)
-    delivery.record_stop_reason("error")
-    response = OutboundMessage(
-        channel="telegram",
-        chat_id="chat-a",
-        content="Sorry, I encountered an error calling the AI model.",
-    )
-
-    await delivery.complete(response, publish_completion=True)
-
-    assert await bus.consume_outbound() is response
 
 
 @pytest.mark.parametrize("channel", ["telegram", "cli", "websocket"])
@@ -325,13 +292,14 @@ def test_websocket_lifecycle_reuses_registered_ingress_owner(tmp_path: Path) -> 
         wth.clear_websocket_turn_if_current("chat-queued", owner)
 
 
-def test_internal_user_input_uses_the_persisted_webui_route(tmp_path: Path) -> None:
+async def test_internal_user_input_uses_the_persisted_webui_route(tmp_path: Path) -> None:
     from nanobot.session import webui_turns as wth
 
     sessions = SessionManager(tmp_path / "sessions")
     target = sessions.get_or_create("websocket:target")
     target.metadata["webui"] = True
     sessions.save(target)
+    await sessions.state.read(target.key)
     factory = TurnDeliveryFactory(
         MessageBus(),
         route_policy=WebuiTurnRoutePolicy(sessions),
@@ -418,7 +386,7 @@ async def test_same_chat_different_sessions_restore_previous_active_projection(
         wth._WEBSOCKET_TURN_OWNERS.pop("shared-chat", None)
 
 
-def test_late_subagent_route_requires_webui_owned_session(tmp_path: Path) -> None:
+async def test_late_subagent_route_requires_webui_owned_session(tmp_path: Path) -> None:
     sessions = SessionManager(tmp_path)
     factory = TurnDeliveryFactory(
         MessageBus(),
@@ -446,6 +414,8 @@ def test_late_subagent_route_requires_webui_owned_session(tmp_path: Path) -> Non
 
     session = sessions.get_or_create(session_key)
     session.metadata["webui"] = True
+    sessions.save(session)
+    await sessions.state.read(session_key)
     first_visible_route = factory.create(msg, session_key).route
     second_visible_route = factory.create(msg, session_key).route
 
@@ -471,3 +441,26 @@ def test_late_subagent_route_requires_webui_owned_session(tmp_path: Path) -> Non
         "injected_event": "subagent_result",
         "subagent_task_id": "sub-1",
     }
+
+
+@pytest.mark.asyncio
+async def test_cross_session_display_route_rejects_stale_lifetime(tmp_path):
+    from nanobot.session.display_history import HISTORY_GENERATION_METADATA_KEY
+    from nanobot.session.sqlite_store import SessionConflictError
+
+    sessions = SessionManager(tmp_path)
+    target = await sessions.state.get_header("websocket:chat")
+    source = await sessions.state.get_header("heartbeat")
+    policy = WebuiTurnRoutePolicy(sessions)
+    factory = TurnDeliveryFactory(MessageBus(), route_policy=policy, route_admission=policy.admit)
+    message = InboundMessage(channel="system", sender_id="cron", chat_id="websocket:chat", content="notice")
+    delivery = factory.create(message, source.key)
+    await delivery.bind_session_generation(source.generation)
+    assert delivery.route.metadata[HISTORY_GENERATION_METADATA_KEY] == target.generation
+    assert delivery.delivery_message.session_generation == source.generation
+    response = delivery.background_response("done", streamed=False, latency_ms=1)
+    assert response.metadata[HISTORY_GENERATION_METADATA_KEY] == target.generation
+    await sessions.state.reset(target.key)
+    with pytest.raises(SessionConflictError):
+        await policy.admit(delivery.route, source.key, source.generation)
+    await sessions.state.aclose()

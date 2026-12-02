@@ -82,6 +82,8 @@ test.each([
   ["webui/src/lib/model.ts", 'import "../i18n";', "webui-lib-bootstrap"],
   ["webui/src/lib/model.ts", 'import "../i18n/index.ts";', "webui-lib-bootstrap"],
   ["webui/src/lib/format.ts", 'import i18n from "i18next";', "pure-format-utils"],
+  ["webui/src/components/markdown-diagrams/runtime.ts", 'import { render } from "pele/lazy";', "diagram-worker-engine"],
+  ["webui/src/components/markdown-diagrams/MermaidBlock.tsx", 'import { SaxesParser } from "saxes";', "diagram-worker-output"],
 ])("rejects the owning boundary in %s", (relative, source, rule) => {
   expect(inspect(relative, source)).toHaveLength(1);
   expect(inspect(relative, source)[0]).toContain(`[${rule}] must not import`);
@@ -92,6 +94,8 @@ test.each([
   ["tui/src/client/api.ts", 'import "../../../packages/client-events/notifications";'],
   ["webui/src/lib/model.ts", 'import "../../../packages/client-events/notifications";'],
   ["webui/src/channel-plugins/types.ts", 'import type { ComponentType } from "react";'],
+  ["webui/src/components/markdown-diagrams/pele.worker.ts", 'import { render } from "pele/lazy";'],
+  ["webui/src/components/markdown-diagrams/svg-image.ts", 'import { parse } from "css-tree/parser";'],
 ])("permits the shared contract or contribution interface in %s", (relative, source) => {
   expect(inspect(relative, source)).toEqual([]);
 });
@@ -110,23 +114,11 @@ test("permits channel registry composition through a Vite glob", () => {
   expect(inspect("webui/src/channel-plugins/registry.ts", 'import.meta.glob("../../../nanobot/channels/*/webui/index.{ts,tsx}", { eager: true });')).toEqual([]);
 });
 
-test("includes nested dynamic import locations in diagnostics", () => {
-  expect(inspect("webui/src/lib/model.ts", 'export async function load() {\n  return import("@/components/View");\n}')).toEqual([
-    "webui/src/lib/model.ts:2: [webui-lib] must not import webui/src/components/View",
-  ]);
-});
-
 function run() {
   return Bun.spawnSync([process.execPath, script, "--project", project, "--root", root], {
     cwd: process.cwd(), stdout: "pipe", stderr: "pipe",
   });
 }
-
-test("CLI accepts a repository with valid client and shared dependencies", () => {
-  const result = run();
-  expect(result.exitCode).toBe(0);
-  expect(new TextDecoder().decode(result.stdout)).toContain(`Client import boundaries passed (${project},`);
-});
 
 test("CLI rejects a client violation with its source location", () => {
   const relative = project === "webui" ? "webui/src/lib/model.ts" : "tui/src/client/api.ts";
@@ -134,7 +126,10 @@ test("CLI rejects a client violation with its source location", () => {
   write(relative, `export async function load() {\n  return import("${target}");\n}\n`);
   const result = run();
   expect(result.exitCode).toBe(1);
-  expect(new TextDecoder().decode(result.stderr)).toContain(`${relative}:2:`);
+  const diagnostic = project === "webui"
+    ? "[webui-lib] must not import webui/src/components/View"
+    : "[tui-client] must not import tui/src/app/app";
+  expect(new TextDecoder().decode(result.stderr).trim()).toBe(`${relative}:2: ${diagnostic}`);
 });
 
 test("CLI rejects a shared contract that acquires a UI dependency", () => {
@@ -149,6 +144,7 @@ test("ignores test modules in production source scans", () => {
   write(relative, 'import "../../../webui/src/components/View";\n');
   const result = run();
   expect(result.exitCode).toBe(0);
+  expect(new TextDecoder().decode(result.stdout)).toContain(`Client import boundaries passed (${project},`);
 });
 
 test("checks the actual shared source directory rather than a fixture inventory", () => {

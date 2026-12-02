@@ -1,7 +1,9 @@
+import asyncio
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
@@ -10,7 +12,6 @@ from nanobot.session.session_handles import (
     SESSION_HANDLE_METADATA_KEY,
     SessionHandleResolver,
     _allocate_name,
-    _tier_size,
     normalize_session_handle,
 )
 from nanobot.session.types import SESSION_TYPE_KEY, SessionType
@@ -44,12 +45,6 @@ def test_handle_is_pronounceable_stable_and_stored_with_session(tmp_path: Path) 
     assert metadata is not None
     assert metadata["metadata"][SESSION_HANDLE_METADATA_KEY] == first.name
     assert not (manager.sessions_dir / "session_handles.json").exists()
-
-
-def test_pronounceable_tiers_have_millions_of_candidates() -> None:
-    assert _tier_size(2) == 2_560
-    assert _tier_size(3) == 163_840
-    assert _tier_size(4) == 10_485_760
 
 
 def test_allocator_produces_distinct_short_names() -> None:
@@ -138,7 +133,7 @@ def test_session_snapshot_and_handle_sync_share_one_lock(
     resolver.list_all()
     snapshot_taken = Event()
     release_snapshot = Event()
-    original_list = manager.list_sessions
+    original_list = manager.list_handle_metadata
 
     def paused_list():
         rows = original_list()
@@ -146,7 +141,7 @@ def test_session_snapshot_and_handle_sync_share_one_lock(
         assert release_snapshot.wait(timeout=2)
         return rows
 
-    monkeypatch.setattr(manager, "list_sessions", paused_list)
+    monkeypatch.setattr(manager, "list_handle_metadata", paused_list)
     with ThreadPoolExecutor(max_workers=2) as pool:
         old_sync = pool.submit(resolver.list_all)
         assert snapshot_taken.wait(timeout=2)
@@ -219,3 +214,27 @@ def test_private_type_cannot_be_resolved_through_an_existing_handle(tmp_path: Pa
 
     reopened = SessionManager(tmp_path)
     assert SessionHandleResolver(reopened).list_all() == []
+
+
+async def test_runtime_existing_handles_do_not_wait_for_an_external_write_lock(tmp_path):
+    manager = SessionManager(tmp_path)
+    state = manager.state
+    await state.get("websocket:existing")
+    expected = await state.ensure_session_handles()
+    ready, release = Event(), Event()
+
+    def hold():
+        with sqlite3.connect(manager._store.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            ready.set()
+            assert release.wait(5)
+
+    thread = Thread(target=hold)
+    thread.start()
+    try:
+        assert await asyncio.to_thread(ready.wait, 2)
+        assert await asyncio.wait_for(state.ensure_session_handles(), timeout=2) == expected
+    finally:
+        release.set()
+        thread.join()
+        await state.aclose()

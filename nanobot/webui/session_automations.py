@@ -1,5 +1,3 @@
-"""Automation payloads for the embedded WebUI."""
-
 from __future__ import annotations
 
 from collections.abc import Collection
@@ -10,8 +8,8 @@ from nanobot.cron.session_turns import is_bound_cron_job
 from nanobot.cron.types import CronJob
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.manager import (
-    _message_preview_text,  # pyright: ignore[reportPrivateUsage]
-    _metadata_title,  # pyright: ignore[reportPrivateUsage]
+    message_preview_text,
+    metadata_title,
 )
 from nanobot.triggers.local_types import LocalTrigger
 from nanobot.webui.session_identity import is_webui_session_key
@@ -91,6 +89,24 @@ def session_automations_payload(
             session_manager=session_manager,
         )
     }
+
+
+def session_automation_counts(
+    cron_service: _CronServiceLike | None,
+    local_trigger_store: _LocalTriggerStoreLike | None,
+) -> dict[str, int]:
+    """Count the same bindings as session_automation_jobs, without reading transcripts."""
+    counts: dict[str, int] = {}
+    if cron_service is not None:
+        for job in cron_service.list_jobs(include_disabled=True):
+            key = job.payload.session_key
+            if key and is_webui_session_key(key) and is_bound_cron_job(job):
+                counts[key] = counts.get(key, 0) + 1
+    if local_trigger_store is not None:
+        for trigger in local_trigger_store.list_triggers(include_disabled=True):
+            if is_webui_session_key(trigger.session_key):
+                counts[trigger.session_key] = counts.get(trigger.session_key, 0) + 1
+    return counts
 
 
 def all_automations_payload(
@@ -322,7 +338,7 @@ def _websocket_origin_payload(
     if session_manager is not None:
         data = session_manager.read_session_file(session_key)
         if isinstance(data, dict):
-            title = _metadata_title(data.get("metadata"))
+            title = metadata_title(data.get("metadata"))
             preview = _session_preview(data.get("messages"))
 
     return {
@@ -344,7 +360,7 @@ def _session_preview(messages: Any) -> str:
         message = cast(dict[str, Any], message_value)
         if is_hidden_history_message(message):
             continue
-        text = _message_preview_text(message)
+        text = message_preview_text(message)
         if not text:
             continue
         if message.get("role") == "user":

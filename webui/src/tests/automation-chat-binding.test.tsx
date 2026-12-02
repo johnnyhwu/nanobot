@@ -44,7 +44,7 @@ it("keeps the original route until acknowledgement and saves the reviewed prompt
   await user.type(screen.getByRole("textbox", { name: "Task instructions" }), "New instructions");
   await user.click(screen.getByRole("button", { name: "Save and change" }));
   expect(save).toHaveBeenCalledWith(job, { target_id: "target", revision: "rev-1", message: "New instructions" });
-  expect(screen.getByRole("button", { name: "Changing…" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Changing" })).toBeDisabled();
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   let refresh!: (value: AutomationChatsPayload) => void;
   vi.mocked(fetchAutomationChats).mockImplementation(() => new Promise(resolve => { refresh = resolve; }));
@@ -208,6 +208,23 @@ it("keeps the current chat visible when discovery fails and permits a retry", as
   await user.click(await screen.findByRole("button", { name: "Retry loading chats" }));
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Run in chat" })).toBeEnabled());
   expect(fetchAutomationChats).toHaveBeenCalledTimes(2);
+});
+
+it("aborts discovery for the previous task and ignores its delayed chat choices", async () => {
+  let first!: (value: AutomationChatsPayload) => void;
+  let second!: (value: AutomationChatsPayload) => void;
+  vi.mocked(fetchAutomationChats).mockImplementationOnce(() => new Promise(resolve => { first = resolve; }));
+  vi.mocked(fetchAutomationChats).mockImplementationOnce(() => new Promise(resolve => { second = resolve; }));
+  const { rerender } = render(<AutomationDetailDialog {...props} job={job} onChangeChat={vi.fn()} />);
+  const oldSignal = vi.mocked(fetchAutomationChats).mock.calls[0][2]!;
+  rerender(<AutomationDetailDialog {...props} job={{ ...job, id: "another-task", chat_binding_revision: "rev-next" }} onChangeChat={vi.fn()} />);
+  expect(oldSignal.aborted).toBe(true);
+  await act(async () => first({ ...choices, current: target }));
+  expect(screen.getByRole("combobox", { name: "Run in chat" })).toBeDisabled();
+  expect(screen.getByRole("combobox", { name: "Run in chat" })).not.toHaveTextContent("Product team");
+  await act(async () => second({ ...choices, current: target, revision: "rev-next" }));
+  expect(screen.getByRole("combobox", { name: "Run in chat" })).toHaveTextContent("Product team");
+  expect(screen.getByRole("combobox", { name: "Run in chat" })).toBeEnabled();
 });
 
 const webTarget = { ...target, channel: "websocket" };

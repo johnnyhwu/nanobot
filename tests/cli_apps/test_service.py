@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from nanobot.agent import plugins as agent_plugins
 from nanobot.agent.skills import SkillsLoader
+from nanobot.apps.cli import service as cli_service
 from nanobot.apps.cli.service import CliAppError, CliAppManager, CliAppsRuntimeConfig
 
 
@@ -363,6 +367,64 @@ def test_catalog_cache_fresh_can_include_optional_sources(tmp_path: Path) -> Non
 
     assert manager.catalog_cache_fresh() is True
     assert manager.catalog_cache_fresh(include_optional=True) is False
+
+
+def test_fetch_registry_async_offloads_cache_io_and_preserves_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _manager(tmp_path)
+    cache_path = manager._cache_path("harness")
+    _write_cache(cache_path, {"meta": {"updated": "old"}, "clis": []})
+    fetched = {"meta": {"updated": "2026-10-17"}, "clis": [{"name": "gimp"}]}
+    loop_thread = threading.get_ident()
+    io_threads: list[tuple[str, int]] = []
+    network_threads: list[int] = []
+    real_cached_registry = manager._cached_registry
+    real_write = cli_service._write_json
+    real_client = httpx.AsyncClient
+
+    def read(path: Path):
+        io_threads.append(("read", threading.get_ident()))
+        return real_cached_registry(path)
+
+    def write(path: Path, data: dict) -> None:
+        io_threads.append(("write", threading.get_ident()))
+        real_write(path, data)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        network_threads.append(threading.get_ident())
+        await asyncio.sleep(0)
+        if len(network_threads) == 1:
+            return httpx.Response(200, json=fetched)
+        raise httpx.ConnectError("offline registry", request=request)
+
+    def no_sync_network(*args, **kwargs):
+        raise AssertionError("registry refresh must keep asynchronous HTTP")
+
+    monkeypatch.setattr(manager, "_cached_registry", read)
+    monkeypatch.setattr(cli_service, "_write_json", write)
+    monkeypatch.setattr(cli_service.httpx, "get", no_sync_network)
+    monkeypatch.setattr(
+        cli_service.httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    async def check() -> None:
+        url = "https://registry.invalid/catalog.json"
+        assert await manager._fetch_registry_async(url, cache_path, force_refresh=True) == fetched
+        writes_before_failure = [item for item in io_threads if item[0] == "write"]
+        assert writes_before_failure
+        assert await manager._fetch_registry_async(url, cache_path, force_refresh=True) == fetched
+        assert [item for item in io_threads if item[0] == "write"] == writes_before_failure
+
+    asyncio.run(check())
+
+    assert json.loads(cache_path.read_text(encoding="utf-8"))["data"] == fetched
+    assert not list(cache_path.parent.glob(f".{cache_path.name}.*.tmp"))
+    assert network_threads == [loop_thread, loop_thread]
+    assert {operation for operation, _ in io_threads} == {"read", "write"}
+    assert all(thread != loop_thread for _, thread in io_threads), io_threads
 
 
 def test_payload_cache_only_without_cache_returns_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1008,6 +1070,36 @@ def test_run_blocks_working_dir_outside_workspace(tmp_path: Path) -> None:
 
     with pytest.raises(CliAppError, match="outside the configured workspace"):
         manager.run("gimp", working_dir="/etc", restrict_to_workspace=True)
+
+
+@pytest.mark.parametrize("action", ["install", "update", "uninstall"])
+def test_desktop_cli_apps_cannot_change_bundled_packages(tmp_path, monkeypatch, action):
+    manager = _manager(tmp_path)
+    _seed_catalog(manager)
+    app = manager.get_app("gimp")
+    monkeypatch.setattr(manager, "get_app", lambda *args, **kwargs: app)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    (tmp_path / "nanobot-application").touch()
+    monkeypatch.setattr(cli_service.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(manager, "_run_argv", lambda *args, **kwargs: pytest.fail("ran a package manager"))
+    installed = {} if action == "install" else {"gimp": {"entry_point": app["entry_point"]}}
+    manager._save_installed(installed)
+
+    with pytest.raises(CliAppError, match="desktop app") as exc:
+        getattr(manager, action)("gimp")
+    assert exc.value.status == 409
+    assert manager._load_installed() == installed
+
+
+def test_desktop_cli_apps_allow_uv_tool_but_not_uv_pip(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    (tmp_path / "nanobot-application").touch()
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    app = {"name": "sample", "package_manager": "uv", "install_cmd": "uv tool install sample"}
+    assert manager._argv_for_action(app, "install") == ["uv", "tool", "install", "sample"]
+    app["install_cmd"] = "uv pip install sample"
+    with pytest.raises(CliAppError, match="desktop app"):
+        manager._argv_for_action(app, "install")
 
 
 def test_install_uses_uv_pip_when_pip_unavailable(

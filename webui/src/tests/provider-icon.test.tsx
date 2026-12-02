@@ -16,7 +16,7 @@ describe("settings provider icons", () => {
 
   it.each([
     "openai_codex", "anthropic", "deepseek", "gemini", "xai_grok", "longcat", "openrouter", "github_copilot",
-    "edenai", "opencode", "opencode_zen", "opencode_go", "kimi_coding",
+    "aimlapi_gateway", "edenai", "opencode", "opencode_zen", "opencode_go", "kimi_coding",
   ])(
     "shows %s on a single white tile with a small inset after loading",
     (provider) => {
@@ -40,13 +40,15 @@ describe("settings provider icons", () => {
       expect(icon).not.toHaveAttribute("style");
       expect(fallback).toHaveClass("opacity-0");
       expect(image).toHaveClass("opacity-100");
-      expect(image).not.toHaveClass("invert", "grayscale");
+      for (const className of ["invert", "grayscale"]) {
+        expect(image).not.toHaveClass(className);
+      }
     },
   );
 
   it.each([
     "aihubmix", "bedrock", "exa", "groq", "lm_studio", "minimax", "minimax_anthropic",
-    "modelscope", "moonshot", "olostep", "tavily", "xiaomi_mimo", "zhipu",
+    "modelscope", "moonshot", "olostep", "shengsuanyun", "tavily", "xiaomi_mimo", "zhipu",
   ])(
     "does not double-frame %s's primary tile, but preserves unknown fallback assets",
     (provider) => {
@@ -60,7 +62,9 @@ describe("settings provider icons", () => {
       fireEvent.load(image);
       expect(image).toHaveClass("opacity-100");
       expect(icon).toHaveClass("bg-transparent");
-      expect(icon).not.toHaveClass("bg-white", "bg-muted");
+      for (const className of ["bg-white", "bg-muted"]) {
+        expect(icon).not.toHaveClass(className);
+      }
 
       fireEvent.error(image);
       expect(image).toHaveAttribute("src", providerBrand(provider)!.logoUrls[1]);

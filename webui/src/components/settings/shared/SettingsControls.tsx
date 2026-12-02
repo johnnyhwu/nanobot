@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
-import { CircleAlert, Loader2, RotateCcw, X } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { LoadingRing } from "@/components/ui/loading-ring";
+import { CircleAlert, RotateCcw, X } from "@/icons";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -32,7 +33,7 @@ export function CapabilityInstallNotice({
   return (
     <div className="flex items-start gap-3 rounded-control border border-border/55 bg-muted/22 px-3.5 py-3">
       {installing ? (
-        <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />
+        <LoadingRing className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
       ) : (
         <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
       )}
@@ -68,7 +69,7 @@ export function NanobotFeatureInstallDialog({
         className="w-[min(calc(100vw-2rem),24rem)] gap-0 p-5 text-center"
       >
         <DialogHeader className="items-center space-y-0 text-center">
-          <DialogTitle className="text-center text-[20px] font-semibold leading-tight tracking-[-0.02em] text-foreground">
+          <DialogTitle className="text-center text-title tracking-[-0.02em] text-foreground">
             {tx("settings.nanobotFeatures.installConfirmTitle", "Install support for {{name}}?", { name })}
           </DialogTitle>
           <DialogDescription className="mt-3 max-w-[20rem] text-center text-[14px] leading-6 text-muted-foreground">
@@ -101,7 +102,7 @@ export function NanobotFeatureInstallDialog({
             disabled={!feature || installing}
             className="h-11 w-full min-w-0 !whitespace-normal px-5 text-center text-[15px] font-semibold"
           >
-            {installing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden /> : null}
+            {installing ? <LoadingRing className="mr-2 h-4 w-4" /> : null}
             {installOnly
               ? tx("settings.nanobotFeatures.installOnlyConfirmAction", "Install support")
               : tx("settings.nanobotFeatures.installConfirmAction", "Install and enable")}
@@ -176,7 +177,7 @@ export function RestartRequiredNotice({
           className="h-8 rounded-full px-2 text-[12px] font-medium text-muted-foreground hover:text-foreground"
         >
           {isRestarting ? (
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+            <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
           ) : (
             <RotateCcw className="mr-1.5 h-3.5 w-3.5" aria-hidden />
           )}
@@ -189,7 +190,7 @@ export function RestartRequiredNotice({
 
 export function SettingsSectionTitle({ children }: { children: ReactNode }) {
   return (
-    <h2 className="settings-section-title select-none text-[13px] font-semibold tracking-[-0.01em] text-foreground/85">
+    <h2 className="settings-section-title select-none text-ui-heading tracking-[-0.01em] text-foreground/85">
       {children}
     </h2>
   );
@@ -215,7 +216,7 @@ export function SettingsRow({
   return (
     <div className="settings-row rounded-xl transition-colors settings-hover focus-within:bg-sidebar-accent/60">
       <div className="min-w-0">
-        <div className="select-none text-[14px] font-medium leading-5 text-foreground">
+        <div className="select-none text-control-label text-foreground">
           {description ? <SettingsHint description={description}>{title}</SettingsHint> : title}
         </div>
       </div>
@@ -235,7 +236,7 @@ export function ReadOnlyRow({
 }) {
   return (
     <SettingsRow title={title} description={description}>
-      <span className="block max-w-full truncate text-left text-[13px] text-muted-foreground sm:max-w-[320px] sm:text-right">
+      <span className="block max-w-full truncate text-left text-ui text-muted-foreground sm:max-w-[320px] sm:text-right">
         {value}
       </span>
     </SettingsRow>
@@ -311,7 +312,7 @@ export function RestartSettingsFooter({
             className="rounded-full"
           >
             {isRestarting ? (
-              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+              <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
             ) : (
               <RotateCcw className="mr-1.5 h-3.5 w-3.5" aria-hidden />
             )}
@@ -324,6 +325,7 @@ export function RestartSettingsFooter({
             size="sm"
             variant="ghost"
             onClick={onReset}
+            data-settings-reset=""
             disabled={!dirty || saving}
             className="rounded-full"
           >
@@ -411,16 +413,20 @@ export function NumberInput({
   onChange: (value: number) => void;
   suffix?: string;
 }) {
+  const [draft, setDraft] = useState<{ text: string; value: number } | null>(null);
   return (
     <div className="relative w-full">
       <Input
         type="number"
         min={min}
         max={max}
-        value={value}
+        aria-invalid={!Number.isFinite(value) || value < min || value > max}
+        value={draft && Object.is(draft.value, value) ? draft.text : Number.isFinite(value) ? value : ""}
         onChange={(event) => {
-          const parsed = Number(event.target.value);
-          if (Number.isFinite(parsed)) onChange(parsed);
+          const text = event.target.value;
+          const parsed = text.trim() ? Number(text) : Number.NaN;
+          setDraft({ text, value: parsed });
+          onChange(parsed);
         }}
         className={cn("h-9 w-full rounded-full text-[13px]", suffix && "pr-12")}
       />

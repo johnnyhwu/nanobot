@@ -1,25 +1,26 @@
-"""WebUI CLI command."""
-
+import hashlib
+import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import typer
 from pydantic import ValidationError
 from rich.console import Console
 
-from nanobot.cli import terminal as cli_terminal
+from nanobot.cli.dock import dock_icon, request_gateway_icon
 from nanobot.cli.runtime_config import (
     _print_config_error,
     _print_runtime_config_validation_error,
     _provider_setup_error,
     _validate_session_storage,
 )
+from nanobot.cli.tty import ensure_interactive_tty_mode
 from nanobot.cli.webui_support import (
     _attach_to_background_gateway,
     _confirm_webui_action,
     _ensure_local_webui_channel,
     _gateway_health_ready,
     _host_for_local_browser,
-    _load_webui_setup_config,
     _open_webui_browser,
     _prepare_webui_bundle_for_gateway,
     _print_foreground_port_conflict,
@@ -51,7 +52,6 @@ def _wait_with_existing_foreground_gateway(
     gateway_port: int,
     dev_server: WebUIDevServer,
 ) -> None:
-    """Keep a Vite sidecar alive without taking ownership of an external gateway."""
     import time
 
     try:
@@ -83,7 +83,10 @@ def webui(
         "--dev",
         help="Run the Vite development server with live frontend updates",
     ),
+    dev_port: int = typer.Option(5173, "--dev-port", min=1, max=65535, help="Vite development port (with --dev)"),
     no_open: bool = typer.Option(False, "--no-open", help="Do not open a browser"),
+    no_dock: bool = typer.Option(False, "--no-dock", help="Do not show the macOS Dock icon"),
+    detach: bool = typer.Option(False, "--detach", help="Keep the gateway running and return to the terminal"),
     yes: bool = typer.Option(
         False,
         "--yes",
@@ -92,14 +95,23 @@ def webui(
     ),
 ) -> None:
     """Prepare the local WebUI, start the gateway, and open the browser workbench."""
-    from nanobot.config.loader import resolve_config_env_vars, save_config
+    from nanobot.config.errors import ConfigLoadError
+    from nanobot.config.loader import load_config_for_setup, resolve_config_env_vars, save_config
     from nanobot.gateway import (
         GatewayClientLease,
         GatewayInstance,
         GatewayRuntime,
     )
+    from nanobot.installation_receipt import RECEIPT_NAME, managed_extras
 
-    cli_terminal._ensure_interactive_tty_mode()
+    receipt = Path(sys.prefix) / RECEIPT_NAME
+    if receipt.exists() and not dev:
+        managed_extras(str(Path(sys.prefix).resolve()), hashlib.sha256(receipt.read_bytes()).hexdigest())
+        detach = True
+    if detach and dev:
+        raise typer.BadParameter("--detach cannot keep a Vite development server alive")
+
+    ensure_interactive_tty_mode()
     config_path = _resolve_webui_config_path(config)
     if background:
         import shlex
@@ -118,11 +130,13 @@ def webui(
             "  [cyan]nanobot webui --config " + shlex.quote(str(config_path)) + "[/cyan]"
         )
         raise typer.Exit(1)
-    created_config = not config_path.exists()
-    if created_config:
+    if not config_path.exists():
         _confirm_webui_action("Set up nanobot and open WebUI on this device?", yes=yes)
-
-    setup_config = _load_webui_setup_config(config_path)
+    try:
+        setup_config, created_config = load_config_for_setup(config_path)
+    except ConfigLoadError as exc:
+        _print_config_error(exc)
+        raise typer.Exit(1) from exc
     if workspace:
         setup_config.agents.defaults.workspace = workspace
 
@@ -173,7 +187,7 @@ def webui(
     runtime_config = resolved_webui_config
     effective_gateway_port = gateway_port if gateway_port is not None else runtime_config.gateway.port
 
-    dev_browser_url = webui_dev_browser_url(webui_url) if dev else None
+    dev_browser_url = webui_dev_browser_url(webui_url, port=dev_port) if dev else None
     if not dev:
         webui_bundle_mode = _webui_build_mode_for_interactive(yes=yes)
         _prepare_webui_bundle_for_gateway(runtime_config, mode=webui_bundle_mode)
@@ -207,29 +221,56 @@ def webui(
     def announce_ready(url: str, *, managed: bool) -> None:
         _print_webui_ready(
             runtime_config, config_path, url, workspace=workspace, dev=dev, managed=managed,
-            provider_error=provider_error,
+            provider_error=provider_error, detached=detach,
         )
         if not no_open:
             _open_webui_browser(url, wait=False)
 
-    gateway_ready = _gateway_health_ready(runtime_config.gateway.host, effective_gateway_port)
-    webui_ready = _webui_endpoint_reachable(webui_url)
-    existing_gateway = gateway_ready and webui_ready
-    if not existing_gateway:
-        gateway_port_taken = gateway_ready or _tcp_endpoint_reachable(
-            _host_for_local_browser(runtime_config.gateway.host),
-            effective_gateway_port,
+    from concurrent.futures import ThreadPoolExecutor
+
+    # The two listeners are independent; a cold launch need not wait for both timeouts in series.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        gateway_probe = pool.submit(
+            _tcp_endpoint_reachable, _host_for_local_browser(runtime_config.gateway.host), effective_gateway_port,
         )
-        if gateway_port_taken or webui_ready:
-            _print_foreground_port_conflict(
-                webui_url=webui_url,
-                gateway_host=runtime_config.gateway.host,
-                gateway_port=effective_gateway_port,
-            )
+        webui_ready = _webui_endpoint_reachable(webui_url)
+        gateway_port_taken = gateway_probe.result()
+    existing_gateway = gateway_port_taken and webui_ready and _gateway_health_ready(
+        runtime_config.gateway.host, effective_gateway_port,
+    )
+    if not existing_gateway and (gateway_port_taken or webui_ready):
+        _print_foreground_port_conflict(
+            webui_url=webui_url,
+            gateway_host=runtime_config.gateway.host,
+            gateway_port=effective_gateway_port,
+        )
+        raise typer.Exit(1)
+
+    if detach:
+        status = runtime.status()
+        if existing_gateway and not status.running:
+            raise typer.BadParameter("The existing gateway has another owner; use its launch command")
+        request_gateway_icon(runtime.paths.state_path, enabled=not no_dock)
+        if changed_webui and status.running:
+            result = runtime.restart(start_options, timeout_s=20)
+            if result.ok:
+                # Restart retains the old lifetime; detached launch promotes it.
+                result = runtime.start_background(start_options)
+        else:
+            result = runtime.start_background(start_options)
+        if not result.ok and result.message != "gateway_already_running":
+            console.print(f"[red]Gateway could not start: {result.message}[/red]")
             raise typer.Exit(1)
+        if not _wait_for_webui(webui_url, timeout_s=20):
+            console.print("[red]WebUI did not become ready. Check the gateway logs.[/red]")
+            console.print(f"Logs: {runtime.paths.log_path}", markup=False)
+            raise typer.Exit(1)
+        announce_ready(webui_url, managed=True)
+        return
 
     lease = GatewayClientLease(runtime, kind="webui")
     lease.acquire()
+    desktop = ExitStack()
     try:
         if not existing_gateway:
             console.print("[dim]Starting WebUI…[/dim]")
@@ -245,10 +286,13 @@ def webui(
             try:
                 with run_webui_dev_server(
                     target_url=webui_dev_proxy_target(webui_url),
-                    browser_url=dev_browser_url,
+                    port=dev_port,
                     output=lambda message: console.print(message, style="dim", markup=False),
                 ) as dev_server:
                     managed = not existing_gateway or runtime.status().running
+                    desktop.enter_context(dock_icon(
+                        dev_browser_url, instance=runtime.paths.state_path, enabled=not no_dock,
+                    ))
                     announce_ready(dev_browser_url, managed=managed)
                     if managed:
                         _attach_to_background_gateway(
@@ -268,8 +312,12 @@ def webui(
             return
 
         managed = not existing_gateway or runtime.status().running
+        desktop.enter_context(dock_icon(
+            webui_url, instance=runtime.paths.state_path, enabled=managed and not no_dock,
+        ))
         announce_ready(webui_url, managed=managed)
         if managed:
             _attach_to_background_gateway(runtime, log_cursor=log_cursor)
     finally:
+        desktop.close()
         lease.release(wait_for_stop=False)

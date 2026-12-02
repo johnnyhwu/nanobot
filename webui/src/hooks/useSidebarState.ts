@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useClient } from "@/providers/ClientProvider";
 import { normalizeWorkbenchState } from "@/components/workbench/workbench-model";
 import { fetchSidebarState } from "@/lib/api";
+import { normalizeWorkspacePath } from "@/lib/workspace";
 import type { ChatSummary, SidebarStatePayload } from "@/lib/types";
 
 const DEFAULT_SIDEBAR_STATE: SidebarStatePayload = {
   schema_version: 1,
   pinned_keys: [],
-  archived_keys: [],
   session_order: [],
   title_overrides: {},
   project_name_overrides: {},
@@ -17,8 +17,6 @@ const DEFAULT_SIDEBAR_STATE: SidebarStatePayload = {
   workbench: { version: 1, tabs: {} },
   view: {
     density: "comfortable",
-    show_previews: false,
-    show_timestamps: false,
     show_archived: false,
     sort: "updated_desc",
   },
@@ -89,17 +87,15 @@ function normalizeSidebarState(raw: unknown): SidebarStatePayload {
   return {
     schema_version: 1,
     pinned_keys: uniqueStrings(value.pinned_keys),
-    archived_keys: uniqueStrings(value.archived_keys),
     session_order: uniqueStrings(value.session_order),
     title_overrides: stringMap(value.title_overrides),
-    project_name_overrides: stringMap(value.project_name_overrides),
+    project_name_overrides: Object.fromEntries(Object.entries(stringMap(value.project_name_overrides))
+      .map(([path, name]) => [normalizeWorkspacePath(path), name])),
     tags_by_key: tagsMap(value.tags_by_key),
     collapsed_groups: boolMap(value.collapsed_groups),
     workbench: normalizeWorkbenchState(value.workbench),
     view: {
       density,
-      show_previews: Boolean(view.show_previews),
-      show_timestamps: Boolean(view.show_timestamps),
       show_archived: Boolean(view.show_archived),
       sort,
     },
@@ -123,7 +119,6 @@ function pruneMissingSessions(
   return {
     ...state,
     pinned_keys: filterKeys(state.pinned_keys),
-    archived_keys: filterKeys(state.archived_keys),
     session_order: filterKeys(state.session_order),
     title_overrides: filterMap(state.title_overrides),
     tags_by_key: filterMap(state.tags_by_key),
@@ -134,119 +129,175 @@ function sameState(a: SidebarStatePayload, b: SidebarStatePayload): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+function withTitleOverride(
+  state: SidebarStatePayload,
+  key: string,
+  title: string | undefined,
+): SidebarStatePayload {
+  const titles = { ...state.title_overrides };
+  if (title === undefined) delete titles[key];
+  else titles[key] = title;
+  return { ...state, title_overrides: titles };
+}
+
+type SidebarUpdater = (current: SidebarStatePayload) => SidebarStatePayload;
+type Confirmation = { resolve: () => void; reject: (error: unknown) => void };
+type PendingRename = Confirmation & { key: string; title: string };
+
 export function useSidebarState(
   sessions: ChatSummary[],
-  sessionsLoaded: boolean,
-): {
-  state: SidebarStatePayload;
-  loading: boolean;
-  update: (
-    updater: (state: SidebarStatePayload) => SidebarStatePayload,
-  ) => Promise<void>;
-} {
+  catalogLoaded: boolean,
+) {
   const { client, token } = useClient();
   const tokenRef = useRef(token);
   const stateRef = useRef(DEFAULT_SIDEBAR_STATE);
+  const loadedRef = useRef(false);
   const connectionOpenRef = useRef(client.status === "open");
-  const pendingPersistenceRef = useRef<SidebarStatePayload | null>(null);
-  const persistenceInFlightRef = useRef(false);
-  const flushPersistenceRef = useRef<() => void>(() => {});
+  const dirty = useRef(false);
+  const confirmations = useRef(new Set<Confirmation>());
+  const renames = useRef<PendingRename[]>([]);
+  const activeRename = useRef<PendingRename | undefined>(undefined);
+  const saving = useRef(false);
   const [state, setState] = useState<SidebarStatePayload>(DEFAULT_SIDEBAR_STATE);
   const [loading, setLoading] = useState(true);
   tokenRef.current = token;
-  stateRef.current = state;
+  const publish = useCallback((next: SidebarStatePayload) => {
+    stateRef.current = next;
+    // Overlay unacknowledged intent for display only. Preference writes still
+    // start from the base snapshot and never persist a queued rename early.
+    let visible = next;
+    if (activeRename.current) visible = withTitleOverride(visible, activeRename.current.key, activeRename.current.title);
+    for (const rename of renames.current) visible = withTitleOverride(visible, rename.key, rename.title);
+    setState(visible);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     setLoading(true);
-    (async () => {
+    const load = async () => {
+      if (cancelled || loadedRef.current) return;
       try {
         const loaded = normalizeSidebarState(await fetchSidebarState(tokenRef.current));
-        if (cancelled) return;
-        stateRef.current = loaded;
-        setState(loaded);
+        if (cancelled || loadedRef.current) return;
+        loadedRef.current = true;
+        publish(loaded);
+        setLoading(false);
       } catch {
-        if (cancelled) return;
-        stateRef.current = DEFAULT_SIDEBAR_STATE;
-        setState(DEFAULT_SIDEBAR_STATE);
-      } finally {
-        if (!cancelled) setLoading(false);
+        if (cancelled || loadedRef.current) return;
+        // A failed read is not an empty store. Keep writes blocked until a
+        // retry can load the saved state, including after gateway restarts.
+        retryTimer = setTimeout(() => void load(), 3_000);
       }
-    })();
+    };
+    void load();
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
     };
-  }, []);
+  }, [publish]);
 
-  const flushPersistence = useCallback(() => {
-    if (
-      persistenceInFlightRef.current
-      || !connectionOpenRef.current
-      || pendingPersistenceRef.current === null
-    ) return;
+  const rejectPending = useCallback((error: unknown) => {
+    for (const confirmation of confirmations.current) confirmation.reject(error);
+    confirmations.current.clear();
+    if (!renames.current.length) return;
+    for (const rename of renames.current.splice(0)) rename.reject(error);
+    publish(stateRef.current);
+  }, [publish]);
 
-    const next = pendingPersistenceRef.current;
-    pendingPersistenceRef.current = null;
-    persistenceInFlightRef.current = true;
-    void client.setSidebarState(next)
-      .then((saved) => {
-        persistenceInFlightRef.current = false;
-        if (pendingPersistenceRef.current === null) {
-          const canonical = normalizeSidebarState(saved);
-          stateRef.current = canonical;
-          setState(canonical);
+  const flush = useCallback(async () => {
+    if (saving.current) return;
+    saving.current = true;
+    while (connectionOpenRef.current && (dirty.current || renames.current.length)) {
+      const rename = dirty.current ? undefined : renames.current.shift();
+      activeRename.current = rename;
+      // Later edits wait for the next snapshot, not the write already in flight.
+      const batch = [...confirmations.current];
+      dirty.current = false;
+      try {
+        const current = stateRef.current;
+        const next = rename ? normalizeSidebarState(withTitleOverride(current, rename.key, rename.title)) : current;
+        const saved = normalizeSidebarState(await client.setSidebarState(next));
+        activeRename.current = undefined;
+        if (!dirty.current) publish(saved);
+        else if (rename) publish(withTitleOverride(stateRef.current, rename.key, saved.title_overrides[rename.key]));
+        for (const confirmation of batch) {
+          if (confirmations.current.delete(confirmation)) confirmation.resolve();
         }
-        flushPersistenceRef.current();
-      })
-      .catch(() => {
-        persistenceInFlightRef.current = false;
-        if (pendingPersistenceRef.current === null) {
-          pendingPersistenceRef.current = next;
+        rename?.resolve();
+      } catch (error) {
+        if (rename) {
+          activeRename.current = undefined;
+          publish(stateRef.current);
+          rename.reject(error);
+        } else {
+          dirty.current = true;
+          rejectPending(error);
+          break; // Retry preferences on reconnect; never silently retry a rename.
         }
-      });
-  }, [client]);
-  flushPersistenceRef.current = flushPersistence;
-
-  const persist = useCallback((next: SidebarStatePayload) => {
-    pendingPersistenceRef.current = next;
-    flushPersistence();
-  }, [flushPersistence]);
+      }
+    }
+    saving.current = false;
+  }, [client, publish, rejectPending]);
 
   useEffect(() => client.onStatus((status) => {
     connectionOpenRef.current = status === "open";
-    if (status === "open") flushPersistence();
-  }), [client, flushPersistence]);
+    if (connectionOpenRef.current) void flush();
+    else rejectPending(new Error("WebUI connection is not open"));
+  }), [client, flush, rejectPending]);
 
   useEffect(() => client.onSidebarStateUpdate((incoming) => {
-    if (
-      persistenceInFlightRef.current
-      || pendingPersistenceRef.current !== null
-    ) return;
-    const loaded = normalizeSidebarState(incoming);
-    stateRef.current = loaded;
-    setState(loaded);
-  }), [client]);
+    if (saving.current || dirty.current) return;
+    loadedRef.current = true;
+    publish(normalizeSidebarState(incoming));
+    setLoading(false);
+  }), [client, publish]);
 
-  const update = useCallback(
-    async (updater: (current: SidebarStatePayload) => SidebarStatePayload) => {
+  const enqueueUpdate = useCallback(
+    (updater: SidebarUpdater, confirmation?: Confirmation) => {
+      if (!loadedRef.current) {
+        confirmation?.reject(new Error("Sidebar state is not loaded"));
+        return;
+      }
       const next = normalizeSidebarState(updater(stateRef.current));
-      if (sameState(next, stateRef.current)) return;
-      stateRef.current = next;
-      setState(next);
-      persist(next);
+      if (sameState(next, stateRef.current)) {
+        confirmation?.resolve();
+        return;
+      }
+      if (confirmation) {
+        if (!connectionOpenRef.current) {
+          confirmation.reject(new Error("WebUI connection is not open"));
+          return;
+        }
+        confirmations.current.add(confirmation);
+      }
+      dirty.current = true;
+      publish(next);
+      void flush();
     },
-    [persist],
+    [flush, publish],
   );
 
-  const pruned = useMemo(() => {
-    if (!sessionsLoaded || loading) return state;
-    return pruneMissingSessions(state, sessions);
-  }, [loading, sessions, sessionsLoaded, state]);
+  const update = useCallback((updater: SidebarUpdater) => enqueueUpdate(updater), [enqueueUpdate]);
+  const updateConfirmed = useCallback((updater: SidebarUpdater) => new Promise<void>((resolve, reject) => {
+    enqueueUpdate(updater, { resolve, reject });
+  }), [enqueueUpdate]);
+
+  const rename = useCallback((key: string, title: string): Promise<void> => {
+    if (!loadedRef.current) return Promise.reject(new Error("Sidebar state is not loaded"));
+    if (!connectionOpenRef.current) {
+      return Promise.reject(new Error("WebUI connection is not open"));
+    }
+    return new Promise<void>((resolve, reject) => {
+      renames.current.push({ key: key.trim(), title: title.trim(), resolve, reject });
+      publish(stateRef.current);
+      void flush();
+    });
+  }, [flush, publish]);
 
   useEffect(() => {
-    if (!sessionsLoaded || loading || sameState(pruned, state)) return;
-    void update(() => pruned);
-  }, [loading, pruned, sessionsLoaded, state, update]);
+    if (catalogLoaded && !loading) update(current => pruneMissingSessions(current, sessions));
+  }, [loading, sessions, catalogLoaded, state, update]);
 
-  return { state, loading, update };
+  return { state, loading, update, updateConfirmed, rename };
 }

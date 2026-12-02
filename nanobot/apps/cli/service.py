@@ -1,7 +1,6 @@
-"""CLI-Anything catalog, install state, and safe CLI execution."""
-
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -23,6 +22,7 @@ from loguru import logger
 from nanobot.agent.skill_metadata import parse_skill_metadata, valid_skill_metadata
 from nanobot.apps.protocol import app_manifest, compact_dict
 from nanobot.config.paths import get_runtime_subdir
+from nanobot.installation_receipt import application_package_blocked_reason
 from nanobot.security.workspace_policy import is_path_within
 
 CLI_ANYTHING_REGISTRY_URL = "https://hkuds.github.io/CLI-Anything/registry.json"
@@ -208,7 +208,6 @@ def _now() -> float:
 
 
 def _as_object_dict(value: object) -> dict[str, Any] | None:
-    """Narrow a JSON-like object to the string-keyed mapping used by this module."""
     return cast(dict[str, Any], value) if isinstance(value, dict) else None
 
 
@@ -409,7 +408,6 @@ def _truncate(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
 
 
 def _catalog_description(app: dict[str, Any]) -> str:
-    """Return catalog copy without implying vendor endorsement."""
     description = str(app.get("description") or "")
     return _ENDORSEMENT_WORD_RE.sub("", description).strip()
 
@@ -460,6 +458,13 @@ class CliAppManager:
         """Return registry names explicitly installed through CLI Apps."""
         return sorted(str(name) for name in self._load_installed())
 
+    def managed_plugin_owners(self) -> dict[Path, str]:
+        """Map the plugin directories managed by installed CLI Apps to their owners."""
+        return {
+            (self.workspace / _plugin_skill_relative_path(name)).parents[2].resolve(): name
+            for name in self.installed_names()
+        }
+
     def installed_skill_aliases(self) -> dict[str, str]:
         """Map pre-plugin CLI App skill names to their portable identities."""
         aliases: dict[str, str] = {}
@@ -506,7 +511,7 @@ class CliAppManager:
         *,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        data, cached_at = self._cached_registry(cache_path)
+        data, cached_at = await asyncio.to_thread(self._cached_registry, cache_path)
         if (
             not force_refresh
             and data is not None
@@ -526,7 +531,7 @@ class CliAppManager:
                 return data
             raise
 
-        _write_json(cache_path, {"_cached_at": _now(), "data": fetched})
+        await asyncio.to_thread(_write_json, cache_path, {"_cached_at": _now(), "data": fetched})
         return fetched
 
     async def refresh_catalog_cache(self, *, force_refresh: bool = False) -> None:
@@ -973,6 +978,8 @@ class CliAppManager:
     ) -> list[str] | None:
         strategy = self._strategy(app)
         if strategy == "pip":
+            if reason := application_package_blocked_reason():
+                raise CliAppError(reason, status=409)
             if action == "install":
                 return self._pip_install_argv(app)
             if action == "update":
@@ -985,7 +992,12 @@ class CliAppManager:
             return self._split_safe_command(app, key, "brew")
         if strategy == "uv":
             key = {"install": "install_cmd", "update": "update_cmd", "uninstall": "uninstall_cmd"}[action]
-            return self._split_safe_command(app, key, "uv")
+            argv = self._split_safe_command(app, key, "uv")
+            # uv tool owns a separate environment. Other uv recipes can target this Python.
+            isolated_tool = argv[1:3] in (["tool", "install"], ["tool", "upgrade"], ["tool", "uninstall"])
+            if not isolated_tool and (reason := application_package_blocked_reason()):
+                raise CliAppError(reason, status=409)
+            return argv
         if strategy == "bundled":
             return None
         raise CliAppError("this CLI app uses an unsupported install strategy")

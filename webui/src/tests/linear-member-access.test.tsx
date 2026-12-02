@@ -64,12 +64,6 @@ describe("Linear member access", () => {
     expect(store.getSnapshot().payload?.members.every(member => !member.allowed)).toBe(true);
   });
 
-  it("shows members without team subtitles or a team filter", async () => {
-    await openMembers();
-    expect(screen.queryByRole("combobox", { name: "Filter by team" })).not.toBeInTheDocument();
-    expect(screen.queryByText("nanobot", { exact: true })).not.toBeInTheDocument();
-  });
-
   it("keeps one workspace-level switch per member regardless of team membership", async () => {
     requestMutation.mockResolvedValue({ ...roster, members: [
       { ...roster.members[0], teams: ["Core", "Desktop"] },
@@ -168,7 +162,8 @@ describe("Linear member access", () => {
     expect(requestMutation).toHaveBeenCalledTimes(1);
     fireEvent.click(header());
     expect(requestMutation).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("Finding members…")).toBeVisible();
+    expect(screen.getByRole("status", { name: "Finding members…" })).toHaveAttribute("aria-busy", "true");
+    expect(document.querySelectorAll("[data-member-skeleton-row]")).toHaveLength(3);
     expect(screen.getByRole("textbox", { name: "Search members" })).toBeEnabled();
     expect(header()).toBeEnabled();
     expect(document.querySelector(".animate-spin")).toBeNull();
